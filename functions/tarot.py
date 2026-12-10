@@ -1,53 +1,41 @@
-import discord
-from discord.ext import commands
 import json
 import random
-import os
+
+import discord
+from discord.ext import commands
+
+from diederich.config import ROOT
 
 
 class Tarot(commands.Cog):
-
-    def __init__(self, bot):
-        self.bot = bot
-
-        # Safe path loading
-        base_dir = os.path.dirname(__file__)
-        json_path = os.path.join(base_dir, "..", "data", "tarot.json")
-
-        with open(json_path, "r", encoding="utf-8") as f:
-            self.deck = json.load(f)
-
-
-    @commands.group(invoke_without_command=True)
-    async def tarot(self, ctx):
-        await ctx.send(
-            "Use `>tarot random` or `>tarot question <your question>`"
+    def __init__(self):
+        self.deck = json.loads(
+            (ROOT / "data" / "tarot.json").read_text(encoding="utf-8")
         )
 
-
-    @tarot.command()
-    async def random(self, ctx):
-
+    async def draw(self, ctx: commands.Context, question: str | None = None):
         card = random.choice(self.deck)
-
-        await ctx.send(
-            f"🔮 Random Tarot Draw 🔮\n"
-            f"🃏 **Card:** {card['name']}\n"
-            f"📖 **Meaning:** {card['upright']}"
+        embed = discord.Embed(
+            title=card["name"],
+            description=card["upright"],
+            color=discord.Color.dark_purple(),
         )
+        if question:
+            embed.add_field(name="Your question", value=question[:1024], inline=False)
+        await ctx.send(embed=embed)
 
+    @commands.group(invoke_without_command=True, help="Draw a tarot card.")
+    async def tarot(self, ctx: commands.Context):
+        await ctx.send("Use `>tarot random` or `>tarot question <your question>`.")
 
-    @tarot.command()
-    async def question(self, ctx, *, question: str):
+    @tarot.command(help="Draw a random card.")
+    async def random(self, ctx: commands.Context):
+        await self.draw(ctx)
 
-        card = random.choice(self.deck)
-
-        await ctx.send(
-            f"🔮 Question: {question} 🔮\n"
-            f"🃏 {card['name']}\n"
-            f"{card['upright']}"
-        )
+    @tarot.command(help="Draw a card for your question.")
+    async def question(self, ctx: commands.Context, *, question: str):
+        await self.draw(ctx, question)
 
 
 async def setup(bot):
-    await bot.add_cog(Tarot(bot))
+    await bot.add_cog(Tarot())

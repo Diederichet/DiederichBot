@@ -1,127 +1,109 @@
-import discord
-from discord.ext import commands
+import argparse
 import asyncio
+import logging
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
 import aiohttp
-import random
-import json
+import discord
 
-# Check for PyNaCl (required for voice)
-try:
-    import nacl
-    VOICE_AVAILABLE = True
-except Exception:
-    VOICE_AVAILABLE = False
-    print("Warning: PyNaCl is not installed. Voice features will be disabled. Install with: pip install PyNaCl")
+from deploy.runtime import (
+    AlreadyRunning,
+    instance_lock,
+    keep_windows_awake,
+    shutdown_signals,
+)
+from diederich.client import Bot
+from diederich.config import RUNTIME, ConfigurationError, Settings
+from diederich.logging_setup import configure_logging
+from diederich.store import Store
 
-intents = discord.Intents.default()
-intents.message_content = True
-
-bot = commands.Bot(command_prefix='>', intents=intents)
-
-denied_links = [
-    "https://tenor.com/view/stop-sign-red-gif-25972505",
-    "https://tenor.com/view/no-babyjake-nope-not-allowed-cant-do-that-gif-21337058",
-    "https://tenor.com/view/you-can-not-say-that-youre-cancelled-you-are-cancelled-censored-not-allowed-gif-27665358",
-    "https://tenor.com/view/woah-bro-you-cant-say-that-skeleton-pepsi-gif-23570205",
-    "https://tenor.com/view/1984-george-orwell-george-orwell-1984-1984-chips-1984-ruffles-gif-7144052804264359069",
-    "https://tenor.com/view/youre-fired-donald-trump-the-apprentice-point-gif-8557097",
-    "https://tenor.com/view/disgust-disgusting-puke-vomit-eww-gif-19262390",
-    "https://tenor.com/view/lmfao-dead-stan-twitter-emoji-gif-23492742"
-]
-
-# -------------------------
-# Bot Ready Event
-# -------------------------
-
-@bot.event
-async def on_ready():
-    print(f'{bot.user} has connected to Discord!')
+LOG = logging.getLogger("diederich")
+EXIT_CONFIG = 78
+EXIT_ALREADY_RUNNING = 73
 
 
-# -------------------------
-# Basic Commands
-# -------------------------
-
-@bot.command()
-async def ping(ctx):
-    await ctx.send('pong')
-
-
-@bot.command()
-async def join(ctx):
-    if not VOICE_AVAILABLE:
-        await ctx.send("Voice support is unavailable. Please install PyNaCl: `pip install PyNaCl`")
-        return
-
-    if ctx.author.voice is None or ctx.author.voice.channel is None:
-        await ctx.send("You must be connected to a voice channel to use this command.")
-        return
-
-    channel = ctx.author.voice.channel
-
+async def run_until_stopped(client, token: str, stop: asyncio.Event) -> None:
+    connection = asyncio.create_task(client.start(token, reconnect=True))
+    shutdown = asyncio.create_task(stop.wait())
     try:
-        if ctx.voice_client is None:
-            await channel.connect()
-        else:
-            await ctx.voice_client.move_to(channel)
-
-        await asyncio.sleep(5)
-
-        vc = ctx.voice_client
-        if vc is not None:
-            await vc.disconnect()
-
-        await ctx.send('bye lmao')
-
-    except Exception as e:
-        await ctx.send(f"Voice action failed: {e}")
-
-
-# -------------------------
-# Message Filter
-# -------------------------
-
-@bot.event
-async def on_message(message):
-    if message.author.bot:
-        return
-
-    content = message.content.upper()
-
-    if "GOON" in content:
-        try:
-            await message.delete()
-        except Exception as e:
-            print("Delete failed:", e)
-
-        await message.channel.send(
-            "Rule 5: Absolutely no G**NING Allowed!1!"
+        done, _ = await asyncio.wait(
+            (connection, shutdown), return_when=asyncio.FIRST_COMPLETED
         )
-
-        await message.channel.send(
-            random.choice(denied_links)
-        )
-
-    await bot.process_commands(message)
-
-
-# -------------------------
-# Main Startup
-# -------------------------
-
-async def main():
-    async with bot:
-
-        # Explicit extension loading
-        await bot.load_extension("functions.fun")
-        await bot.load_extension("functions.tarot")
-
-        print("Loaded extensions: fun, tarot")
-
-        with open('creds.txt') as file:
-            token = file.read().strip()
-
-        await bot.start(token)
+        if connection in done:
+            await connection
+            raise RuntimeError("Discord connection exited unexpectedly.")
+    finally:
+        for task in (connection, shutdown):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(connection, shutdown, return_exceptions=True)
 
 
-asyncio.run(main())
+async def run_bot(settings: Settings, store: Store, supervised: bool) -> None:
+    stop = asyncio.Event()
+    with shutdown_signals(stop, supervisor_pipe=sys.stdin if supervised else None):
+        await store.initialize()
+        if settings.analytics:
+            await store.record_start(datetime.now(UTC).date())
+        if stop.is_set():
+            return
+        timeout = aiohttp.ClientTimeout(total=7)
+        async with (
+            aiohttp.ClientSession(timeout=timeout) as web,
+            Bot(settings, store, web) as bot,
+        ):
+            await run_until_stopped(bot, settings.token, stop)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run or back up DiederichBot.")
+    parser.add_argument("--backup", type=Path, metavar="DESTINATION")
+    parser.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    store = Store(RUNTIME / "bot.sqlite3")
+    if args.backup:
+        if not store.path.is_file():
+            parser.error("No bot database exists yet.")
+        store.backup(args.backup)
+        print(f"Backup written to {args.backup}")
+        return 0
+
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    try:
+        with instance_lock(RUNTIME / "bot.lock"):
+            try:
+                settings = Settings.load()
+            except ConfigurationError as error:
+                configure_logging(
+                    RUNTIME / "logs" / "bot.log", console=not args.supervised
+                )
+                LOG.error("%s", error)
+                return EXIT_CONFIG
+            configure_logging(
+                RUNTIME / "logs" / "bot.log",
+                settings.token,
+                console=not args.supervised,
+            )
+            try:
+                with keep_windows_awake():
+                    LOG.info("Starting DiederichBot")
+                    asyncio.run(run_bot(settings, store, args.supervised))
+            except (discord.LoginFailure, discord.PrivilegedIntentsRequired):
+                LOG.error(
+                    "Discord rejected the login or Message Content Intent. Check bot settings."
+                )
+                return EXIT_CONFIG
+            except Exception:
+                LOG.exception("Bot stopped unexpectedly")
+                return 1
+            LOG.info("Bot stopped gracefully")
+            return 0
+    except AlreadyRunning:
+        print("DiederichBot is already running in this installation.", file=sys.stderr)
+        return EXIT_ALREADY_RUNNING
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

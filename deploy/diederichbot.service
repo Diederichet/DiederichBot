@@ -1,0 +1,25 @@
+[Unit]
+Description=DiederichBot Discord bot
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=diederichbot
+Group=diederichbot
+WorkingDirectory=/opt/diederichbot
+ExecStart=/opt/diederichbot/.venv/bin/python -m deploy.supervisor
+Restart=on-failure
+RestartSec=30s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/diederichbot/runtime
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target
